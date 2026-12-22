@@ -1,0 +1,17 @@
+# OS and editor artifacts
+.DS_Store
+*~
+*.swp
+
+# Local upstream checkouts and build directories
+pono-src/
+avr-src/
+abc-src/
+build/
+dist/
+*.o
+*.a
+*.so
+*.dylib
+__pycache__/
+*.pyc

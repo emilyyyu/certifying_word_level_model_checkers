@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# abc-cert: Certifying BTOR2 word-level model checker powered by ABC + btor2abc.
+#
+# Compatible with Cerbtora's `certified` and `fuzzer` scripts:
+#   abc-cert <model.btor2> [<sat_witness_out> [<unsat_witness_out>]] [options]
+#
+# Options:
+#   --abc <path>        Path to patched ABC binary (default: $ABC_BIN or <repo>/abc/bin/abc)
+#   --btor2abc <path>   Path to btor2abc binary (default: $BTOR2ABC_BIN or <repo>/abc/bin/btor2abc)
+#   --preproc <cmds>    Combinational ABC commands before pdr (must preserve PIs & latches, e.g. "dc2; balance")
+#   --pdr-opts <opts>   Extra flags passed to ABC's `pdr` command
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+
+ABC_BIN="${ABC_BIN:-$ROOT_DIR/bin/abc}"
+BTOR2ABC_BIN="${BTOR2ABC_BIN:-$ROOT_DIR/bin/btor2abc}"
+PREPROC=""
+PDR_OPTS=""
+
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --abc) ABC_BIN="$2"; shift 2 ;;
+    --btor2abc) BTOR2ABC_BIN="$2"; shift 2 ;;
+    --preproc) PREPROC="$2"; shift 2 ;;
+    --pdr-opts) PDR_OPTS="$2"; shift 2 ;;
+    -h|--help)
+      echo "Usage: $(basename "$0") <model.btor2> [<sat_out> [<unsat_out>]] [--abc <path>] [--btor2abc <path>] [--preproc <cmds>] [--pdr-opts <opts>]"
+      exit 0
+      ;;
+    *) POSITIONAL+=("$1"); shift ;;
+  esac
+done
+
+if [[ ${#POSITIONAL[@]} -lt 1 ]]; then
+  echo "Usage: $(basename "$0") <model.btor2> [<sat_out> [<unsat_out>]]" >&2
+  exit 1
+fi
+
+MODEL="${POSITIONAL[0]}"
+SAT_OUT="${POSITIONAL[1]:-}"
+UNSAT_OUT="${POSITIONAL[2]:-$SAT_OUT}"
+
+[[ -f "$MODEL" ]] || { echo "abc-cert error: model not found: $MODEL" >&2; exit 1; }
+[[ -x "$ABC_BIN" ]] || { echo "abc-cert error: ABC binary not executable: $ABC_BIN" >&2; exit 1; }
+[[ -x "$BTOR2ABC_BIN" ]] || { echo "abc-cert error: btor2abc binary not executable: $BTOR2ABC_BIN" >&2; exit 1; }
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/abc-cert-XXXXXXXX")"
+trap 'rm -rf -- "$TMP"' EXIT HUP INT QUIT TERM
+
+AIG="$TMP/model.aig"
+MAP="$TMP/model.map"
+WIT_AIG="$TMP/witness.aig"
+CEX_AIG="$TMP/cex.aig"
+ABC_LOG="$TMP/abc.log"
+
+# 1. Bit-blast BTOR2 -> AIGER + mapping
+"$BTOR2ABC_BIN" bitblast "$MODEL" "$AIG" "$MAP"
+
+# 2. Run ABC (read_aiger -> optional combinational preproc -> pdr -W -> write_cex -a on SAT)
+ABC_CMD="read_aiger $AIG;"
+if [[ -n "$PREPROC" ]]; then
+  ABC_CMD="$ABC_CMD $PREPROC;"
+fi
+ABC_CMD="$ABC_CMD pdr $PDR_OPTS -W $WIT_AIG; write_cex -a $CEX_AIG"
+
+"$ABC_BIN" -c "$ABC_CMD" > "$ABC_LOG" 2>&1 || true
+
+# 3. Classify result and lift certificate
+if grep -q "Property proved" "$ABC_LOG" && [[ -f "$WIT_AIG" ]]; then
+  if [[ -n "$UNSAT_OUT" ]]; then
+    "$BTOR2ABC_BIN" lift "$MODEL" "$MAP" "$WIT_AIG" "$UNSAT_OUT"
+  fi
+  echo "unsat"
+  exit 0
+elif grep -q "was asserted in frame" "$ABC_LOG" && [[ -f "$CEX_AIG" ]]; then
+  if [[ -n "$SAT_OUT" ]]; then
+    "$BTOR2ABC_BIN" lift-cex "$MODEL" "$MAP" "$CEX_AIG" "$SAT_OUT"
+  fi
+  echo "sat"
+  exit 0
+else
+  echo "unknown"
+  cat "$ABC_LOG" >&2
+  exit 1
+fi

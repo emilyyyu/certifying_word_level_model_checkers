@@ -1,0 +1,449 @@
+diff --git a/avr.py b/avr.py
+index af71f60..64ca8e0 100755
+--- a/avr.py
++++ b/avr.py
+@@ -13,7 +13,9 @@ import os
+ import subprocess
+ import argparse
+ import ntpath
+-from distutils.spawn import find_executable
++import pathlib
++import shutil
++from shutil import which as find_executable
+ 
+ version=2.2
+ 
+@@ -81,6 +83,7 @@ def getopts(header):
+ 	p.add_argument('-la', '--lazy_assume',	help='lazy assumptions level (between 0-2) (default: %r)' % DEFAULT_LAZY_ASSUME, type=int, default=DEFAULT_LAZY_ASSUME)
+ 	p.add_argument('--jgpre',  			help='preprocessing options for jg (default: %s)' % DEFAULT_JG_PREPROCESS, type=str, default=DEFAULT_JG_PREPROCESS)
+ 	p.add_argument('--smt2',     		help='toggles printing system in smt2 format (default: %r)' % DEFAULT_PRINT_SMT2, action="count", default=0)
++	p.add_argument('--dump-btor2-certificate', metavar='FILE', help='export native BTOR2 safety witness after an IC3 proof', default=None)
+ 	p.add_argument('--witness',         help='toggles printing witness (default: %r)' % DEFAULT_PRINT_WITNESS, action="count", default=0)
+ 	p.add_argument('--dot', 			help='option to configure dot files generation (default: %s)' % DEFAULT_DOT, type=str, default=DEFAULT_DOT)
+ 	p.add_argument('--bmc',             help='toggles using bmc engine (default: %r)' % DEFAULT_BMC_EN, action="count", default=0)
+@@ -121,6 +124,48 @@ def split_path(name):
+ def main():
+ 	known, opts = getopts(header)
+ 	print(short_header)
++	certificate = None
++	if opts.dump_btor2_certificate:
++		certificate = pathlib.Path(opts.dump_btor2_certificate).absolute()
++		model = pathlib.Path(opts.file).resolve()
++		workdir = (pathlib.Path(opts.out) / ('work_' + opts.name)).resolve()
++		if certificate.exists() or certificate.is_symlink():
++			raise ValueError('certificate output must be a fresh path')
++		if workdir == model or workdir in model.parents or workdir in certificate.resolve().parents:
++			raise ValueError('model and certificate must be outside AVR working directory')
++		if (opts.bmc or opts.kind or opts.parse or opts.aig or opts.split or opts.memory
++				or opts.init != '-' or opts.property != '-' or opts.top != '-'
++				or opts.jg or opts.vmt or opts.bt or opts.jgpre != '-'):
++			raise ValueError('certificate mode requires ordinary BTOR2 IC3 without state-space modifiers')
++		if model.suffix not in ('.btor2', '.btor'):
++			raise ValueError('certificate mode requires a BTOR2 model')
++		bad_count = 0
++		sorts = {}
++		widths = {}
++		for raw in model.read_text().splitlines():
++			f = raw.split(';', 1)[0].split()
++			if len(f) < 2:
++				continue
++			if f[1] == 'sort':
++				if len(f) == 4 and f[2] == 'bitvec':
++					sorts[int(f[0])] = 'bitvec'
++					widths[int(f[0])] = int(f[3])
++				elif (len(f) == 5 and f[2] == 'array'
++						and sorts.get(int(f[3])) == 'bitvec'
++						and sorts.get(int(f[4])) == 'bitvec'):
++					if widths[int(f[4])] == 1:
++						raise ValueError('AVR certificate arrays require element width at least 2; upstream treats one-bit array values as Booleans')
++					sorts[int(f[0])] = 'array'
++				else:
++					raise ValueError('certificate mode supports bit-vectors and flat bit-vector arrays only')
++			if f[1] in ('justice', 'fair'):
++				raise ValueError('certificate mode supports safety only')
++			bad_count += f[1] == 'bad'
++		if bad_count != 1:
++			raise ValueError('certificate mode requires exactly one bad property')
++		os.environ['AVR_CERTIFICATE_MODEL'] = str(model)
++	else:
++		os.environ.pop('AVR_CERTIFICATE_MODEL', None)
+ 	if not os.path.isfile("avr"):
+ 		raise Exception("avr: main shell script not found")
+ 	if not os.path.isfile(opts.bin + "/vwn"):
+@@ -272,6 +317,16 @@ def main():
+ 	s = subprocess.call("exec " + command, shell=True)
+ 	if (s != 0):
+ 		raise Exception("avr ERROR: return code %d" % s)
++	if certificate is not None:
++		result = (workdir / 'result.pr').read_text().strip()
++		if result in ('avr-h', 'avr-h_triv'):
++			native = workdir / 'certificate.btor2'
++			if not native.is_file():
++				raise RuntimeError('AVR proved safety but could not serialize its invariant; see certificate diagnostic')
++			# Exclusive creation prevents stale output and accidental input overwrites.
++			with certificate.open('xb') as output, native.open('rb') as source:
++				shutil.copyfileobj(source, output)
++			print('BTOR2 certificate: ' + str(certificate))
+ 		
+ if __name__ == '__main__':
+ 	main()
+diff --git a/src/reach/reach_cegar.cpp b/src/reach/reach_cegar.cpp
+index 53d218a..c9c4721 100644
+--- a/src/reach/reach_cegar.cpp
++++ b/src/reach/reach_cegar.cpp
+@@ -9,6 +9,7 @@
+ 
+ 
+ #include "reach_core.h"
++#include "btor2_certificate.h"
+ #include "reach_random.h"
+ #include <execinfo.h>	// to dump call stacks (backtrace, backtrace_symbols)
+ 
+@@ -6014,6 +6015,7 @@ int Reach::verify() {
+ 	if (_ve_model == _ve_prop_eq_1) {
+ 		AVR_LOG(15, 0, "\t(property trivially holds)" << endl);
+ 		_converged_frame = 0;
++		write_btor2_certificate(InstL(), _ve_prop_eq_1, _config->get_working_dir());
+ 		return EXIT_HOLD_TRIV;
+ 	}
+ 
+diff --git a/src/reach/reach_util.cpp b/src/reach/reach_util.cpp
+index f060609..fabfd3e 100644
+--- a/src/reach/reach_util.cpp
++++ b/src/reach/reach_util.cpp
+@@ -9,6 +9,7 @@
+ 
+ 
+ #include "reach_core.h"
++#include "btor2_certificate.h"
+ #include <execinfo.h>	// to dump call stacks (backtrace, backtrace_symbols)
+ 
+ namespace reach
+@@ -449,6 +450,15 @@ Inst* Reach::replace_constant_with_parent(Inst *top, InstToInstM& valMap, bool i
+ 
+   Inst* topRet = top;
+ 
++  // ArrayConst's three operands encode two dimensions and a literal fill
++  // value. Treat the constructor as an atomic constant during predicate
++  // generalization; substituting a state for any operand violates its IR.
++  OpInst* constant_array = OpInst::as(top);
++  if (constant_array && constant_array->get_op() == OpInst::ArrayConst) {
++    top->acex_coi = top;
++    return top;
++  }
++
+   const InstL* ch = top->get_children();
+   if (ch)
+   {
+@@ -522,6 +532,13 @@ Inst* Reach::replace_constant_with_all_parent(Inst *top, int& idx, list< pair< I
+ 
+   Inst* topRet = top;
+ 
++  // Preserve ArrayConst dimensions and its literal fill value.
++  OpInst* constant_array = OpInst::as(top);
++  if (constant_array && constant_array->get_op() == OpInst::ArrayConst) {
++    top->acex_coi = top;
++    return top;
++  }
++
+   const InstL* ch = top->get_children();
+   if (ch)
+   {
+@@ -6284,6 +6301,8 @@ void Reach::check_correctness()
+ 	}
+   /// END
+ 
++  write_btor2_certificate(invariant, _ve_prop_eq_1, _config->get_working_dir());
++
+   bool print_wit = Config::g_print_witness;
+ 	ofstream out;
+ 	ofstream out_smt2;
+diff --git a/src/vwn/btor2_frontend.cpp b/src/vwn/btor2_frontend.cpp
+index ea70225..db2318c 100644
+--- a/src/vwn/btor2_frontend.cpp
++++ b/src/vwn/btor2_frontend.cpp
+@@ -153,7 +153,7 @@ Inst* Btor2Frontend::traverse_node(int64_t nid) {
+ 
+ 		map< int64_t, Inst* >::iterator mit2 = processed.find(id);
+ 		if (mit2 != processed.end()) {
+-			Inst* inst = OpInst::create(OpInst::LogNot, (*mit2).second);
++			Inst* inst = OpInst::create(OpInst::BitWiseNot, (*mit2).second);
+ 			processed[nid] = inst;
+ 			return inst;
+ 		}
+@@ -171,8 +171,7 @@ Inst* Btor2Frontend::traverse_node(int64_t nid) {
+ 	processed[id] = inst;
+ 
+ 	if (negate) {
+-		assert(inst->get_size() == 1);
+-		inst = OpInst::create(OpInst::LogNot, inst);
++		inst = OpInst::create(OpInst::BitWiseNot, inst);
+ 		processed[nid] = inst;
+ 	}
+ 	return inst;
+@@ -246,6 +245,8 @@ Inst* Btor2Frontend::get_state(Btor2Line& t, int sz, SORT sort) {
+ 	Inst* node = NULL;
+ 	string n = "_s" + to_string(states.size()) + "_";
+ 	n += name(t, false);
++	if (std::getenv("AVR_CERTIFICATE_MODEL"))
++		n = "__avr_state_" + to_string(t.id);
+ 	sanitize_name(n);
+ 	node = SigInst::create(n, sz, sort);
+ 	states[n] = node;
+@@ -262,6 +263,8 @@ Inst* Btor2Frontend::get_input(Btor2Line& t, int sz, SORT sort) {
+ 	Inst* node = NULL;
+ 	string n = "_i" + to_string(inputs.size()) + "_";
+ 	n += name(t, false);
++	if (std::getenv("AVR_CERTIFICATE_MODEL"))
++		n = "__avr_input_" + to_string(t.id);
+ 	sanitize_name(n);
+ 	node = SigInst::create(n, sz, sort);
+ 	inputs.insert(node);
+@@ -771,14 +774,29 @@ void Btor2Frontend::get_node(NODE_INFO& info, InstL& args) {
+ 	} break;
+ 	case BTOR2_TAG_redand: {
+ 		assert(args.size() == 1);
++		if (args.front()->get_size() == 1) {
++			node = args.front();
++			done = true;
++			break;
++		}
+ 		opt = OpInst::ReductionAnd;
+ 	} break;
+ 	case BTOR2_TAG_redor: {
+ 		assert(args.size() == 1);
++		if (args.front()->get_size() == 1) {
++			node = args.front();
++			done = true;
++			break;
++		}
+ 		opt = OpInst::ReductionOr;
+ 	} break;
+ 	case BTOR2_TAG_redxor: {
+ 		assert(args.size() == 1);
++		if (args.front()->get_size() == 1) {
++			node = args.front();
++			done = true;
++			break;
++		}
+ 		opt = OpInst::ReductionXor;
+ 	} break;
+ 	case BTOR2_TAG_rol: {
+diff --git a/src/reach/btor2_certificate.h b/src/reach/btor2_certificate.h
+new file mode 100644
+index 0000000..b78215b
+--- /dev/null
++++ b/src/reach/btor2_certificate.h
+@@ -0,0 +1,212 @@
++// Native word-level safety witness export. No SMT solver or bit-blasting is used.
++#ifndef AVR_BTOR2_CERTIFICATE_H
++#define AVR_BTOR2_CERTIFICATE_H
++#include <fstream>
++#include <stdexcept>
++#include <cstdlib>
++#include <cstdio>
++
++namespace reach {
++class Btor2Certificate {
++  std::ostringstream body;
++  long id = 0, bad = 0;
++  std::map<SORT, long> sorts;
++  std::map<std::string, std::pair<long, SORT>> signals;
++  std::map<long, SORT> source_sorts;
++  std::map<Inst*, long> memo;
++  Inst* property;
++  long property_node;
++  long typed_line(const std::string& op, const SORT& type, const std::string& args) {
++    long s = sort(type), n = ++id;
++    body << n << " " << op << " " << s;
++    if (!args.empty()) body << " " << args;
++    body << "\n";
++    return n;
++  }
++  long line(const std::string& op, unsigned width, const std::string& args) {
++    return typed_line(op, SORT(width), args);
++  }
++  long sort(const SORT& type) {
++    auto found = sorts.find(type);
++    if (found != sorts.end()) return found->second;
++    long domain = 0, range = 0;
++    if (type.type == arraytype) {
++      if (type.args.size() != 2 || type.args[0].type != bvtype || type.args[1].type != bvtype)
++        throw std::runtime_error("only bit-vector-indexed arrays of bit-vectors are supported");
++      domain = sort(type.args[0]);
++      range = sort(type.args[1]);
++    } else if (type.type != bvtype) throw std::runtime_error("unsupported invariant sort");
++    long n = ++id;
++    sorts[type] = n;
++    if (type.type == bvtype) body << n << " sort bitvec " << type.sz << "\n";
++    else body << n << " sort array " << domain << " " << range << "\n";
++    return n;
++  }
++  long emit(Inst* e) {
++    if (e == property) return property_node;
++    if (memo.count(e)) return memo.at(e);
++    long result;
++    unsigned w = e->get_size();
++    const SORT type = e->get_sort();
++    sort(type); // Validate the full sort, including array index and element types.
++    if (WireInst* wire = WireInst::as(e)) result = emit(wire->get_port());
++    else if (SigInst* sig = SigInst::as(e)) {
++      const std::string name = sig->get_name();
++      auto found = signals.find(name);
++      if (found == signals.end() || found->second.second != type)
++        throw std::runtime_error("unmapped invariant signal: " + name);
++      result = found->second.first;
++    } else if (NumInst* num = NumInst::as(e)) {
++      if (type.type != bvtype) throw std::runtime_error("non-bit-vector numeric constant");
++      mpz_class value = *num->get_mpz();
++      mpz_fdiv_r_2exp(value.get_mpz_t(), value.get_mpz_t(), w);
++      std::string bits = value.get_str(2);
++      result = line("const", w, std::string(w - bits.size(), '0') + bits);
++    } else if (ExInst* ex = ExInst::as(e)) {
++      long a = emit(ex->get_exp());
++      result = line("slice", w, std::to_string(a) + " " + std::to_string(ex->get_hi()) + " " + std::to_string(ex->get_lo()));
++    } else if (OpInst* op = OpInst::as(e)) {
++      std::vector<Inst*> children(op->get_children()->begin(), op->get_children()->end());
++      // BTOR2 has no constant-array value record. A complete write chain
++      // over a fresh array input denotes the constant independently of that
++      // input in EVERY valuation, including the induction step. Merely
++      // initializing and freezing an auxiliary array state would not suffice.
++      if (op->get_op() == OpInst::ArrayConst) {
++        if (type.type != arraytype || children.size() != 3 || !NumInst::as(children.back()))
++          throw std::runtime_error("malformed constant-array invariant");
++        unsigned iw = type.args[0].sz;
++        if (iw > 8) throw std::runtime_error("learned constant-array expressions exceed the 256-cell export limit");
++        long value = emit(children.back());
++        long current = typed_line("input", type, "avr-constant-array-base");
++        for (unsigned cell = 0; cell < (1u << iw); ++cell) {
++          long index = line("constd", iw, std::to_string(cell));
++          current = typed_line("write", type, std::to_string(current) + " " + std::to_string(index) + " " + std::to_string(value));
++        }
++        memo[e] = current;
++        return current;
++      }
++      std::vector<long> args;
++      for (auto c: children) args.push_back(emit(c));
++      // AVR arithmetic may explicitly request an output width different
++      // from its operands (e.g. full products for overflow predicates).
++      if (op->get_op() == OpInst::Add || op->get_op() == OpInst::Sub || op->get_op() == OpInst::Mult) {
++        for (size_t i = 0; i < children.size(); ++i) {
++          unsigned cw = children[i]->get_size();
++          if (cw < w) args[i] = line("uext", w, std::to_string(args[i]) + " " + std::to_string(w - cw));
++          if (cw > w) args[i] = line("slice", w, std::to_string(args[i]) + " " + std::to_string(w - 1) + " 0");
++        }
++      }
++      std::string tag;
++      bool fold = false, reverse = false;
++      switch (op->get_op()) {
++#define UNARY(a,b) case OpInst::a: tag = b; break;
++#define FOLD(a,b) case OpInst::a: tag = b; fold = true; break;
++        UNARY(Minus,"neg") UNARY(BitWiseNot,"not") UNARY(LogNot,"not")
++        UNARY(Sub,"sub") UNARY(Div,"udiv") UNARY(SDiv,"sdiv")
++        UNARY(Rem,"urem") UNARY(SRem,"srem") UNARY(SMod,"smod")
++        UNARY(Eq,"eq") UNARY(NotEq,"neq")
++        UNARY(Gr,"ugt") UNARY(GrEq,"ugte") UNARY(Le,"ult") UNARY(LeEq,"ulte")
++        UNARY(SGr,"sgt") UNARY(SGrEq,"sgte") UNARY(SLe,"slt") UNARY(SLeEq,"slte")
++        UNARY(ShiftL,"sll") UNARY(VShiftL,"sll")
++        UNARY(ShiftR,"srl") UNARY(VShiftR,"srl")
++        UNARY(AShiftR,"sra") UNARY(VAShiftR,"sra")
++        UNARY(ReductionAnd,"redand") UNARY(ReductionOr,"redor") UNARY(ReductionXor,"redxor")
++        UNARY(Ternary,"ite")
++        UNARY(ArraySelect,"read") UNARY(ArrayStore,"write")
++        UNARY(BitWiseXNor,"xnor") UNARY(BitWiseNand,"nand") UNARY(BitWiseNor,"nor")
++        UNARY(LogXNor,"xnor") UNARY(LogNand,"nand") UNARY(LogNor,"nor")
++        FOLD(Add,"add") FOLD(Mult,"mul")
++        FOLD(BitWiseAnd,"and") FOLD(LogAnd,"and")
++        FOLD(BitWiseOr,"or") FOLD(LogOr,"or")
++        FOLD(BitWiseXor,"xor") FOLD(LogXor,"xor")
++        case OpInst::Concat: tag = "concat"; fold = true; reverse = true; break;
++        case OpInst::Identity: result = args.at(0); memo[e] = result; return result;
++        case OpInst::Sext: case OpInst::Zext:
++          result = line(op->get_op() == OpInst::Sext ? "sext" : "uext", w,
++                        std::to_string(args.at(0)) + " " + std::to_string(w - children.at(0)->get_size()));
++          memo[e] = result; return result;
++        default: throw std::runtime_error("unsupported invariant operator: " + OpInst::op2str(op->get_op()));
++#undef UNARY
++#undef FOLD
++      }
++      if (fold) {
++        if (args.empty()) throw std::runtime_error("empty invariant operator");
++        result = args.at(0);
++        unsigned width = children.at(0)->get_size();
++        for (size_t i = 1; i < args.size(); ++i) {
++          if (reverse) width += children[i]->get_size();
++          else width = w;
++          result = line(tag, width, std::to_string(reverse ? args[i] : result) + " " + std::to_string(reverse ? result : args[i]));
++        }
++      } else {
++        std::string text;
++        for (auto a: args) { if (!text.empty()) text += " "; text += std::to_string(a); }
++        result = typed_line(tag, type, text);
++      }
++    } else throw std::runtime_error("unsupported invariant node");
++    memo[e] = result;
++    return result;
++  }
++public:
++  Btor2Certificate(const char* model, Inst* p): property(p) {
++    std::ifstream input(model);
++    if (!input) throw std::runtime_error("cannot read certificate source model");
++    std::string raw;
++    while (std::getline(input, raw)) {
++      std::istringstream tokens(raw.substr(0, raw.find(';')));
++      long n; std::string tag;
++      if (!(tokens >> n >> tag)) { body << raw << "\n"; continue; }
++      id = std::max(id, n);
++      if (tag == "bad") { tokens >> bad; continue; }
++      if (tag == "sort") {
++        std::string kind;
++        if (!(tokens >> kind)) throw std::runtime_error("malformed model sort");
++        SORT type;
++        if (kind == "bitvec") {
++          unsigned width;
++          if (!(tokens >> width) || width == 0) throw std::runtime_error("malformed bit-vector sort");
++          type = SORT(width);
++        } else if (kind == "array") {
++          long domain, range;
++          if (!(tokens >> domain >> range)) throw std::runtime_error("malformed array sort");
++          const SORT d = source_sorts.at(domain), r = source_sorts.at(range);
++          if (d.type != bvtype || r.type != bvtype)
++            throw std::runtime_error("only bit-vector-indexed arrays of bit-vectors are supported");
++          type = SORT(arraytype, d, r);
++        } else throw std::runtime_error("unsupported model sort");
++        sorts[type] = n;
++        source_sorts[n] = type;
++      }
++      if (tag == "state" || tag == "input") {
++        long s; tokens >> s;
++        std::string key = (tag == "state" ? "__avr_state_" : "__avr_input_") + std::to_string(n);
++        signals[key] = std::make_pair(n, source_sorts.at(s));
++        body << n << " " << tag << " " << s << " =" << n << "\n";
++      } else body << raw << "\n";
++    }
++    if (!bad) throw std::runtime_error("missing bad property");
++    property_node = line("not", 1, std::to_string(bad));
++  }
++  void write(const InstL& invariant, const std::string& path) {
++    long inv = property_node;
++    for (auto e: invariant) {
++      long term = emit(e);
++      inv = line("and", 1, std::to_string(inv) + " " + std::to_string(term));
++    }
++    long violation = line("not", 1, std::to_string(inv));
++    body << ++id << " bad " << violation << " avr-invariant-violation\n";
++    std::ofstream output(path + ".tmp");
++    output << "; AVR native word-level inductive invariant\n" << body.str();
++    output.close();
++    if (!output || std::rename((path + ".tmp").c_str(), path.c_str()) != 0)
++      throw std::runtime_error("cannot write certificate");
++  }
++};
++inline void write_btor2_certificate(const InstL& inv, Inst* property, const std::string& workdir) {
++  const char* model = std::getenv("AVR_CERTIFICATE_MODEL");
++  if (!model) return;
++  try { Btor2Certificate(model, property).write(inv, workdir + "/certificate.btor2"); }
++  catch (const std::exception& error) { std::cerr << "AVR certificate error: " << error.what() << std::endl; }
++}
++}
++#endif

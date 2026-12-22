@@ -1,0 +1,1249 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 32b3ca9..5676215 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -246,6 +246,8 @@ set(
+   "${PROJECT_SOURCE_DIR}/modifiers/static_coi.cpp"
+   "${PROJECT_SOURCE_DIR}/modifiers/op_abstractor.cpp"
+   "${PROJECT_SOURCE_DIR}/printers/btor2_witness_printer.cpp"
++  "${PROJECT_SOURCE_DIR}/printers/btor2_certificate_printer.cpp"
++  "${PROJECT_SOURCE_DIR}/printers/btor2_kind_certificate_printer.cpp"
+   "${PROJECT_SOURCE_DIR}/printers/vcd_witness_printer.cpp"
+   "${PROJECT_SOURCE_DIR}/refiners/array_axiom_enumerator.cpp"
+   "${PROJECT_SOURCE_DIR}/smt/available_solvers.cpp"
+diff --git a/core/ts.h b/core/ts.h
+index 4060942..b87cf9c 100644
+--- a/core/ts.h
++++ b/core/ts.h
+@@ -322,6 +322,17 @@ class TransitionSystem
+    */
+   bool is_functional() const { return functional_; }
+ 
++  /** Whether the transition relation is known to be a partial function of
++   * current states and inputs.  Unlike @ref is_deterministic, this allows
++   * constraints to rule out the unique successor selected by the state update
++   * functions.  Every state variable must still have an update function so
++   * that constraints cannot introduce multiple successors.
++   */
++  bool is_partial_function() const
++  {
++    return functional_ && no_state_updates_.empty();
++  };
++
+   /** Whether the system is deterministic
+    * this is a stronger condition than functional
+    * TODO possibly rename to be less confusing
+diff --git a/engines/ic3.cpp b/engines/ic3.cpp
+index 7c89bd1..379d54c 100644
+--- a/engines/ic3.cpp
++++ b/engines/ic3.cpp
+@@ -91,7 +91,10 @@ void IC3::predecessor_generalization(size_t i,
+   }
+ 
+   Term formula = make_and(input_lits);
+-  if (ts_.is_deterministic()) {
++  if (ts_.is_partial_function()) {
++    // Fixed current-state and input values determine at most one successor.
++    // Right-totality is not needed here: a constraint may remove that
++    // successor, but it cannot create an alternative successor violating c.
+     // NOTE: need to use full trans, not just trans_label_ here
+     //       because we are passing it to the reducer_
+     formula = solver_->make_term(And, formula, ts_.trans());
+diff --git a/engines/kinduction.cpp b/engines/kinduction.cpp
+index f75382b..f666f1c 100644
+--- a/engines/kinduction.cpp
++++ b/engines/kinduction.cpp
+@@ -80,6 +80,7 @@ void KInduction::initialize()
+ 
+   init0_ = unroller_.at_time(ts_.init(), 0);
+   false_ = solver_->make_term(false);
++  certificate_depth_ = -1;
+ 
+   // permanently add term '(sel_init0_ OR init0_)'
+   solver_->reset_assertions();
+@@ -226,13 +227,21 @@ ProverResult KInduction::check_until(int k)
+         if (options_.kind_one_time_base_check_) {
+           // remove bad state at current time 'i'
+           solver_->pop();
+-          if (final_base_case_check(i))
++          if (final_base_case_check(i)) {
++            if (options_.kind_no_simple_path_check_) {
++              certificate_depth_ = i;
++            }
+             return ProverResult::TRUE;
++          }
+           else
+             return ProverResult::FALSE;
+ 
+-        } else
++        } else {
++          if (options_.kind_no_simple_path_check_) {
++            certificate_depth_ = i;
++          }
+           return ProverResult::TRUE;
++        }
+       }
+     }
+ 
+@@ -284,6 +293,15 @@ ProverResult KInduction::check_until(int k)
+   return ProverResult::UNKNOWN;
+ }
+ 
++uint64_t KInduction::certificate_depth() const
++{
++  if (certificate_depth_ < 0) {
++    throw PonoException(
++        "No ordinary property k-induction proof is available for certification");
++  }
++  return static_cast<uint64_t>(certificate_depth_);
++}
++
+ Term KInduction::simple_path_constraint(int i, int j)
+ {
+   assert(!options_.kind_no_simple_path_check_);
+diff --git a/engines/kinduction.h b/engines/kinduction.h
+index f7a4ac8..7f019c5 100644
+--- a/engines/kinduction.h
++++ b/engines/kinduction.h
+@@ -18,6 +18,8 @@
+ 
+ #include <fmt/format.h>
+ 
++#include <cstdint>
++
+ #include "engines/prover.h"
+ #include "options/options.h"
+ 
+@@ -40,7 +42,12 @@ class KInduction : public SafetyProver
+ 
+   ProverResult check_until(int k) override;
+ 
++  // Accepted ordinary property-induction depth for the native history witness.
++  // Completeness and initial-state induction exits do not set this value.
++  uint64_t certificate_depth() const;
++
+  protected:
++  int certificate_depth_ = -1;
+   smt::Term simple_path_constraint(int i, int j);
+   bool check_simple_path_lazy(int i);
+   bool check_simple_path_eager(int i);
+diff --git a/frontends/btor2_encoder.cpp b/frontends/btor2_encoder.cpp
+index e8076fe..8f88948 100644
+--- a/frontends/btor2_encoder.cpp
++++ b/frontends/btor2_encoder.cpp
+@@ -140,6 +140,43 @@ static uint64_t bit_index(int64_t arg)
+   return static_cast<uint64_t>(arg);
+ }
+ 
++static Term variable_rotate(const SmtSolver & solver,
++                            const Term & value,
++                            const Term & amount,
++                            bool left)
++{
++  const Sort sort = value->get_sort();
++  if (sort != amount->get_sort() || sort->get_sort_kind() != BV) {
++    throw PonoException("Variable rotate expects equal bit-vector sorts");
++  }
++
++  const uint64_t width = sort->get_width();
++  assert(width > 0);
++  if (width == 1) {
++    return value;
++  }
++
++  // BTOR2 rotates by the value of the second operand modulo the width.  SMT-
++  // LIB's Rotate_Left/Rotate_Right operators, on the other hand, take a
++  // constant indexed amount.  Encode the variable rotate with shifts.
++  const Term width_term = solver->make_term(width, sort);
++  const Term zero = solver->make_term(0, sort);
++  const Term nbits = solver->make_term(BVUrem, amount, width_term);
++  const Term dbits = solver->make_term(BVSub, width_term, nbits);
++  Term lshift;
++  Term rshift;
++  if (left) {
++    lshift = solver->make_term(BVShl, value, nbits);
++    rshift = solver->make_term(BVLshr, value, dbits);
++  } else {
++    lshift = solver->make_term(BVShl, value, dbits);
++    rshift = solver->make_term(BVLshr, value, nbits);
++  }
++  const Term rotated = solver->make_term(BVOr, lshift, rshift);
++  return solver->make_term(
++      Ite, solver->make_term(Equal, nbits, zero), value, rotated);
++}
++
+ Term BTOR2Encoder::bool_to_bv(const Term & t) const
+ {
+   if (t->get_sort()->get_sort_kind() == BOOL) {
+@@ -326,6 +363,7 @@ void BTOR2Encoder::parse(const std::string filename)
+       Term state = ts_.make_statevar(new_symbol, linesort);
+       terms_[bt2_line->id] = state;
+       statesvec_.push_back(state);
++      state_ids_.insert(bt2_line->id);
+       symbol_map_[new_symbol] = orig_symbol;
+       if (!orig_symbol.empty()) {
+         ts_.name_term(orig_symbol, state);
+@@ -531,27 +569,32 @@ void BTOR2Encoder::parse(const std::string filename)
+         terms_[bt2_line->id] = solver_->make_term(Distinct, t0, t1);
+       }
+     } else if (bt2_line->tag == BTOR2_TAG_slice) {
+-      terms_[bt2_line->id] =
+-          solver_->make_term(Op(Extract,
+-                                bit_index(bt2_line->args[1]),
+-                                bit_index(bt2_line->args[2])),
+-                             bool_to_bv(termargs[0]));
++      Term value = bool_to_bv(termargs[0]);
++      if (bt2_line->args[2] == 0
++          && bt2_line->args[1] + 1 == value->get_sort()->get_width()) {
++        terms_[bt2_line->id] = value;
++      } else {
++        terms_[bt2_line->id] = solver_->make_term(
++            Op(Extract, bit_index(bt2_line->args[1]), bit_index(bt2_line->args[2])), value);
++      }
+     } else if (bt2_line->tag == BTOR2_TAG_sext) {
+-      terms_[bt2_line->id] =
+-          solver_->make_term(Op(Sign_Extend, bit_index(bt2_line->args[1])),
+-                             bool_to_bv(termargs[0]));
++      Term value = bool_to_bv(termargs[0]);
++      terms_[bt2_line->id] = bt2_line->args[1]
++                                 ? solver_->make_term(
++                                       Op(Sign_Extend, bit_index(bt2_line->args[1])), value)
++                                 : value;
+     } else if (bt2_line->tag == BTOR2_TAG_uext) {
+-      terms_[bt2_line->id] =
+-          solver_->make_term(Op(Zero_Extend, bit_index(bt2_line->args[1])),
+-                             bool_to_bv(termargs[0]));
++      Term value = bool_to_bv(termargs[0]);
++      terms_[bt2_line->id] = bt2_line->args[1]
++                                 ? solver_->make_term(
++                                       Op(Zero_Extend, bit_index(bt2_line->args[1])), value)
++                                 : value;
+     } else if (bt2_line->tag == BTOR2_TAG_rol) {
+-      terms_[bt2_line->id] =
+-          solver_->make_term(Op(Rotate_Left, bit_index(bt2_line->args[1])),
+-                             bool_to_bv(termargs[0]));
++      terms_[bt2_line->id] = variable_rotate(
++          solver_, bool_to_bv(termargs[0]), bool_to_bv(termargs[1]), true);
+     } else if (bt2_line->tag == BTOR2_TAG_ror) {
+-      terms_[bt2_line->id] =
+-          solver_->make_term(Op(Rotate_Right, bit_index(bt2_line->args[1])),
+-                             bool_to_bv(termargs[0]));
++      terms_[bt2_line->id] = variable_rotate(
++          solver_, bool_to_bv(termargs[0]), bool_to_bv(termargs[1]), false);
+     } else if (bt2_line->tag == BTOR2_TAG_inc) {
+       Term t = bool_to_bv(termargs[0]);
+       terms_[bt2_line->id] =
+diff --git a/frontends/btor2_encoder.h b/frontends/btor2_encoder.h
+index cfb9d26..6a3890e 100644
+--- a/frontends/btor2_encoder.h
++++ b/frontends/btor2_encoder.h
+@@ -26,6 +26,7 @@ extern "C" {
+ #include <map>
+ #include <string>
+ #include <unordered_map>
++#include <unordered_set>
+ 
+ #include "core/ts.h"
+ #include "smt-switch/smt.h"
+@@ -47,6 +48,21 @@ class BTOR2Encoder
+   const smt::TermVec & fairvec() const { return fairvec_; }
+   const smt::TermVec & inputsvec() const { return inputsvec_; }
+   const smt::TermVec & statesvec() const { return statesvec_; }
++  /** Return the SMT term corresponding to a stable BTOR2 node ID. */
++  smt::Term term(uint64_t id) const
++  {
++    auto it = terms_.find(id);
++    if (it == terms_.end()) {
++      throw PonoException("Unknown BTOR2 node ID " + std::to_string(id));
++    }
++    return it->second;
++  }
++  /** Return a BTOR2 value term in its canonical bit-vector representation. */
++  smt::Term bv_term(uint64_t id) const { return bool_to_bv(term(id)); }
++  bool is_state(uint64_t id) const
++  {
++    return state_ids_.find(id) != state_ids_.end();
++  }
+   const std::map<uint64_t, smt::Term> & no_next_statevars() const
+   {
+     return no_next_states_;
+@@ -83,6 +99,7 @@ class BTOR2Encoder
+   // maintains the order from the btor file
+   smt::TermVec inputsvec_;
+   smt::TermVec statesvec_;
++  std::unordered_set<uint64_t> state_ids_;
+   std::map<uint64_t, smt::Term> no_next_states_;
+   // record the renaming done by the `preprocess` pass, keyed by line id
+   std::unordered_map<int64_t, std::string> state_renaming_table_;
+diff --git a/options/options.cpp b/options/options.cpp
+index 9d89bdc..eb6627e 100644
+--- a/options/options.cpp
++++ b/options/options.cpp
+@@ -45,6 +45,7 @@ enum optionIndex
+   VCDNAME,
+   WITNESS,
+   BTOR2_WITNESS_NAME,
++  BTOR2_CERTIFICATE_NAME,
+   JUSTICE,
+   JUSTICE_TRANSLATOR,
+   STATICCOI,
+@@ -290,6 +291,13 @@ const option::Descriptor usage[] = {
+     Arg::NonEmpty,
+     "  --dump-btor2-witness <filename> \t"
+     "Dump the Btor2 witness into the specified file." },
++  { BTOR2_CERTIFICATE_NAME,
++    0,
++    "",
++    "dump-btor2-certificate",
++    Arg::NonEmpty,
++    "  --dump-btor2-certificate <filename> \t"
++    "Dump a word-level safety certificate for a safe BTOR2 result." },
+   { JUSTICE,
+     0,
+     "j",
+@@ -947,6 +955,7 @@ ProverResult PonoOptions::parse_and_set_options(int argc,
+           justice_translator_ = to_justice_translator(opt.arg);
+           break;
+         case STATICCOI: static_coi_ = true; break;
++        case BTOR2_CERTIFICATE_NAME: btor2_certificate_name_ = opt.arg; break;
+         case SHOW_INVAR: show_invar_ = true; break;
+         case CHECK_INVAR: check_invar_ = true; break;
+         case CHECK_TRANS_TOTAL: check_trans_total_ = true; break;
+diff --git a/options/options.h b/options/options.h
+index d7405e0..da374ba 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -240,6 +240,7 @@ class PonoOptions
+       justice_translator_;  ///< liveness to safety translation algorithm
+   std::string vcd_name_;
+   std::string btor2_witness_name_;
++  std::string btor2_certificate_name_;  ///< native BTOR2 safety witness circuit
+   std::string reset_name_;
+   unsigned long reset_bnd_;
+   std::string clock_name_;
+diff --git a/pono.cpp b/pono.cpp
+index 2555ef6..d6b056b 100644
+--- a/pono.cpp
++++ b/pono.cpp
+@@ -31,6 +31,7 @@
+ #include "core/proverresult.h"
+ #include "core/rts.h"
+ #include "core/ts.h"
++#include "engines/kinduction.h"
+ #include "engines/kliveness.h"
+ #include "engines/prover.h"
+ #include "frontends/btor2_encoder.h"
+@@ -42,6 +43,8 @@
+ #include "modifiers/prop_monitor.h"
+ #include "modifiers/static_coi.h"
+ #include "options/options.h"
++#include "printers/btor2_certificate_printer.h"
++#include "printers/btor2_kind_certificate_printer.h"
+ #include "printers/btor2_witness_printer.h"
+ #include "printers/vcd_witness_printer.h"
+ #include "smt-switch/logging_solver.h"
+@@ -65,6 +68,24 @@ ProverResult check_prop(PonoOptions pono_options,
+                         const SmtSolver & s,
+                         std::vector<UnorderedTermMap> & cex)
+ {
++  const bool certificate = !pono_options.btor2_certificate_name_.empty();
++  if (certificate) {
++    if (pono_options.justice_ || !pono_options.clock_name_.empty()
++        || !pono_options.reset_name_.empty() || pono_options.static_coi_
++        || pono_options.pseudo_init_prop_ || pono_options.promote_inputvars_
++        || pono_options.assume_prop_ || pono_options.cegp_abs_vals_
++        || pono_options.ceg_bv_arith_ || pono_options.ceg_prophecy_arrays_)
++      throw PonoException("BTOR2 certificates require the original safety transition system; disable state-space modifiers");
++    if (pono_options.engine_ == KIND) {
++      // The FMCAD22 history witness proves ordinary property k-induction.
++      // Diameter/simple-path exits establish different proof rules.
++      pono_options.kind_no_simple_path_check_ = true;
++      pono_options.kind_no_ind_check_init_states_ = true;
++      pono_options.kind_no_ind_check_property_ = false;
++      pono_options.kind_no_ind_check_ = false;
++      logger.log(0, "BTOR2 certificate mode: ordinary property k-induction");
++    }
++  }
+   // get property name before it is rewritten
+   const string prop_name = ts.get_name(prop);
+ 
+@@ -189,7 +210,8 @@ ProverResult check_prop(PonoOptions pono_options,
+   }
+ 
+   Term invar;
+-  if (r == TRUE && (pono_options.show_invar_ || pono_options.check_invar_)) {
++  if (r == TRUE && (pono_options.show_invar_ || pono_options.check_invar_
++                    || (certificate && pono_options.engine_ != KIND))) {
+     try {
+       invar = prover->invar();
+     }
+@@ -212,6 +234,19 @@ ProverResult check_prop(PonoOptions pono_options,
+       throw PonoException("Invariant Check FAILED");
+     }
+   }
++  if (r == TRUE && certificate) {
++    if (pono_options.engine_ == KIND) {
++      auto kind = dynamic_pointer_cast<KInduction>(prover);
++      if (!kind) throw PonoException("Cannot obtain k-induction certificate depth");
++      dump_btor2_kind_certificate(pono_options.filename_, pono_options.prop_idx_,
++                                 kind->certificate_depth(), pono_options.btor2_certificate_name_);
++    } else {
++      if (!invar)
++        throw PonoException("Cannot certify: prover did not return an invariant");
++      dump_btor2_certificate(pono_options.filename_, invar,
++                             pono_options.btor2_certificate_name_);
++    }
++  }
+   return r;
+ }
+ 
+@@ -319,12 +354,18 @@ int main(int argc, char ** argv)
+     //       and also only create the transition system once
+     string file_ext = pono_options.filename_.substr(
+         pono_options.filename_.find_last_of(".") + 1);
++    if (!pono_options.btor2_certificate_name_.empty()
++        && file_ext != "btor2" && file_ext != "btor")
++      throw PonoException("--dump-btor2-certificate requires BTOR2 input");
+     if (file_ext == "btor2" || file_ext == "btor") {
+       logger.log(2, "Parsing BTOR2 file: {}", pono_options.filename_);
+       FunctionalTransitionSystem fts(s);
+       BTOR2Encoder btor_enc(pono_options.filename_, fts);
+       const TermVec & propvec = btor_enc.propvec();
+       const auto & justicevec = btor_enc.justicevec();
++      if (!pono_options.btor2_certificate_name_.empty()
++          && (pono_options.justice_ || propvec.size() != 1))
++        throw PonoException("BTOR2 certificate export currently requires exactly one safety property");
+       size_t num_props =
+           pono_options.justice_ ? justicevec.size() : propvec.size();
+       if (pono_options.prop_idx_ >= num_props) {
+diff --git a/printers/btor2_certificate_printer.cpp b/printers/btor2_certificate_printer.cpp
+new file mode 100644
+index 0000000..7dc9b53
+--- /dev/null
++++ b/printers/btor2_certificate_printer.cpp
+@@ -0,0 +1,208 @@
++#include "printers/btor2_certificate_printer.h"
++
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <sstream>
++#include <unordered_map>
++#include <vector>
++
++#include "utils/exceptions.h"
++
++using namespace smt;
++using namespace std;
++
++namespace pono {
++namespace {
++class CertificateEmitter
++{
++ public:
++  explicit CertificateEmitter(const string & filename)
++  {
++    ifstream model(filename);
++    if (!model) throw PonoException("Cannot read certificate model: " + filename);
++    string raw;
++    while (getline(model, raw)) {
++      istringstream line(raw.substr(0, raw.find(';')));
++      uint64_t id;
++      string tag;
++      if (!(line >> id >> tag)) {
++        out_ << raw << '\n';
++        continue;
++      }
++      maximum_ = max(maximum_, id);
++      if (tag == "bad" || tag == "fair" || tag == "justice") continue;
++      if (tag == "sort") {
++        string kind;
++        uint64_t width;
++        line >> kind >> width;
++        if (kind != "bitvec")
++          throw PonoException("BTOR2 certificate export currently requires bit-vector sorts");
++        widths_[id] = width;
++        sorts_[width] = id;
++      }
++      if (tag == "input" || tag == "state") {
++        uint64_t sort;
++        line >> sort;
++        symbols_[tag + to_string(id)] = id;
++        out_ << id << ' ' << tag << ' ' << sort << " =" << id << '\n';
++      } else {
++        out_ << raw << '\n';
++      }
++    }
++  }
++
++  void invariant(const Term & root)
++  {
++    if (width(root) != 1) throw PonoException("Certificate invariant must be Boolean");
++    // Iterative postorder preserves DAG sharing and handles large IC3 frames.
++    vector<pair<Term, bool>> pending{{root, false}};
++    while (!pending.empty()) {
++      auto [term, expanded] = pending.back();
++      pending.pop_back();
++      if (terms_.count(term)) continue;
++      if (!expanded) {
++        pending.emplace_back(term, true);
++        for (const auto & child : *term) {
++          if (!terms_.count(child)) pending.emplace_back(child, false);
++        }
++      } else {
++        terms_[term] = emit(term);
++      }
++    }
++    auto bad = node("not", 1, {terms_.at(root)});
++    out_ << ++maximum_ << " bad " << bad << " pono-certified-safety\n";
++  }
++
++  string str() const { return out_.str(); }
++
++ private:
++  uint64_t width(const Term & term) const
++  {
++    auto sort = term->get_sort();
++    if (sort->get_sort_kind() == BOOL) return 1;
++    if (sort->get_sort_kind() == BV) return sort->get_width();
++    throw PonoException("Unsupported theory in BTOR2 certificate invariant");
++  }
++  uint64_t sort(uint64_t width)
++  {
++    auto found = sorts_.find(width);
++    if (found != sorts_.end()) return found->second;
++    uint64_t id = ++maximum_;
++    out_ << id << " sort bitvec " << width << '\n';
++    sorts_[width] = id;
++    return id;
++  }
++  uint64_t node(const string & tag, uint64_t width,
++                const vector<uint64_t> & args, const string & suffix = "")
++  {
++    uint64_t sid = sort(width), id = ++maximum_;
++    out_ << id << ' ' << tag << ' ' << sid;
++    for (auto arg : args) out_ << ' ' << arg;
++    if (!suffix.empty()) out_ << ' ' << suffix;
++    out_ << '\n';
++    return id;
++  }
++  uint64_t fold(const string & tag, uint64_t width,
++                const vector<uint64_t> & args)
++  {
++    if (args.empty()) return node(tag == "and" ? "one" : "zero", width, {});
++    uint64_t result = args[0];
++    for (size_t i = 1; i < args.size(); ++i)
++      result = node(tag, width, {result, args[i]});
++    return result;
++  }
++  uint64_t emit(const Term & term)
++  {
++    uint64_t w = width(term);
++    if (term->is_symbolic_const()) {
++      auto found = symbols_.find(term->to_string());
++      if (found == symbols_.end())
++        throw PonoException("Certificate invariant contains an unmapped symbol: " + term->to_string());
++      return found->second;
++    }
++    if (term->is_value()) {
++      string value = term->to_string();
++      if (value == "true" || value == "false")
++        return node(value == "true" ? "one" : "zero", 1, {});
++      if (value.rfind("#b", 0) == 0) return node("const", w, {}, value.substr(2));
++      if (value.rfind("#x", 0) == 0) return node("consth", w, {}, value.substr(2));
++      if (value.rfind("(_ bv", 0) == 0) {
++        size_t end = value.find(' ', 5);
++        return node("constd", w, {}, value.substr(5, end - 5));
++      }
++      throw PonoException("Unsupported certificate constant: " + value);
++    }
++    auto op = term->get_op();
++    vector<uint64_t> args;
++    for (const auto & child : *term) args.push_back(terms_.at(child));
++    static const unordered_map<PrimOp, string> operations{
++      {Not,"not"},{BVNot,"not"},{BVNeg,"neg"},
++      {And,"and"},{Or,"or"},{Xor,"xor"},{Implies,"implies"},
++      {BVAnd,"and"},{BVOr,"or"},{BVXor,"xor"},{BVNand,"nand"},
++      {BVNor,"nor"},{BVXnor,"xnor"},{BVAdd,"add"},{BVSub,"sub"},
++      {BVMul,"mul"},{BVUdiv,"udiv"},{BVSdiv,"sdiv"},{BVUrem,"urem"},
++      {BVSrem,"srem"},{BVSmod,"smod"},{BVShl,"sll"},{BVLshr,"srl"},
++      {BVAshr,"sra"},{BVUlt,"ult"},{BVUle,"ulte"},{BVUgt,"ugt"},
++      {BVUge,"ugte"},{BVSlt,"slt"},{BVSle,"slte"},{BVSgt,"sgt"},
++      {BVSge,"sgte"},{BVComp,"eq"},{Ite,"ite"},{Concat,"concat"}
++    };
++    if (op.prim_op == Equal || op.prim_op == Distinct) {
++      vector<uint64_t> tests;
++      for (size_t i = 0; i < args.size(); ++i)
++        for (size_t j = i + 1; j < args.size(); ++j)
++          if (op.prim_op == Distinct || i == 0)
++            tests.push_back(node(op.prim_op == Equal ? "eq" : "neq", 1, {args[i], args[j]}));
++      return fold("and", 1, tests);
++    }
++    if (op.prim_op == Extract)
++      return node("slice", w, args, to_string(op.idx0) + " " + to_string(op.idx1));
++    if (op.prim_op == Zero_Extend || op.prim_op == Sign_Extend)
++      return node(op.prim_op == Zero_Extend ? "uext" : "sext", w, args, to_string(op.idx0));
++    if (op.prim_op == Rotate_Left || op.prim_op == Rotate_Right) {
++      args.push_back(node("constd", w, {}, to_string(op.idx0 % w)));
++      return node(op.prim_op == Rotate_Left ? "rol" : "ror", w, args);
++    }
++    if (op.prim_op == Repeat) {
++      if (op.idx0 == 0) throw PonoException("Zero certificate repeat");
++      uint64_t result = args.at(0), child_width = w / op.idx0;
++      for (uint64_t i = 1; i < op.idx0; ++i)
++        result = node("concat", (i + 1) * child_width, {result, args[0]});
++      return result;
++    }
++    auto found = operations.find(op.prim_op);
++    if (found == operations.end())
++      throw PonoException("Unsupported operator in BTOR2 certificate: " + op.to_string());
++    if (op.prim_op == And || op.prim_op == Or || op.prim_op == Xor
++        || op.prim_op == BVAnd || op.prim_op == BVOr || op.prim_op == BVXor
++        || op.prim_op == BVAdd || op.prim_op == BVMul)
++      return fold(found->second, w, args);
++    return node(found->second, w, args);
++  }
++
++  uint64_t maximum_ = 0;
++  map<uint64_t, uint64_t> widths_, sorts_;
++  unordered_map<string, uint64_t> symbols_;
++  unordered_map<Term, uint64_t> terms_;
++  ostringstream out_;
++};
++}  // namespace
++
++void dump_btor2_certificate(const string & model_filename,
++                           const Term & invariant,
++                           const string & certificate_filename)
++{
++  std::error_code equivalence_error;
++  const bool same_file = std::filesystem::equivalent(
++      model_filename, certificate_filename, equivalence_error);
++  if (model_filename == certificate_filename || same_file)
++    throw PonoException("Certificate output must differ from the model input");
++  CertificateEmitter emitter(model_filename);
++  emitter.invariant(invariant);
++  ofstream output(certificate_filename);
++  if (!output) throw PonoException("Cannot write certificate: " + certificate_filename);
++  output << emitter.str();
++  if (!output) throw PonoException("Error writing certificate: " + certificate_filename);
++}
++}  // namespace pono
+diff --git a/printers/btor2_certificate_printer.h b/printers/btor2_certificate_printer.h
+new file mode 100644
+index 0000000..8c8085b
+--- /dev/null
++++ b/printers/btor2_certificate_printer.h
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include <string>
++#include "smt-switch/smt.h"
++
++namespace pono {
++/** Append an SMT invariant to an identity-mapped copy of the raw BTOR2 model.
++ * The caller must validate the invariant on that raw model before exporting.
++ * All formulas remain word-level BTOR2; unsupported theories fail explicitly.
++ */
++void dump_btor2_certificate(const std::string & model_filename,
++                           const smt::Term & invariant,
++                           const std::string & certificate_filename);
++}  // namespace pono
+diff --git a/printers/btor2_kind_certificate_printer.cpp b/printers/btor2_kind_certificate_printer.cpp
+new file mode 100644
+index 0000000..576f8ce
+--- /dev/null
++++ b/printers/btor2_kind_certificate_printer.cpp
+@@ -0,0 +1,380 @@
++#include "printers/btor2_kind_certificate_printer.h"
++
++extern "C" {
++#include "btor2parser.h"
++}
++
++#include <algorithm>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <limits>
++#include <memory>
++#include <queue>
++#include <sstream>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include "utils/exceptions.h"
++
++namespace pono {
++namespace {
++
++using IdMap = std::unordered_map<int64_t, int64_t>;
++
++bool is_directive(Btor2Tag tag)
++{
++  return tag == BTOR2_TAG_init || tag == BTOR2_TAG_next
++         || tag == BTOR2_TAG_constraint || tag == BTOR2_TAG_bad
++         || tag == BTOR2_TAG_output || tag == BTOR2_TAG_fair
++         || tag == BTOR2_TAG_justice;
++}
++
++// Check exactly the reset dependency condition used in stratified simulation:
++// an identity reset is unconstrained; every other reset may only depend on
++// states earlier in an acyclic dependency order.
++void check_stratified(Btor2Parser * parser,
++                     const std::vector<Btor2Line *> & states)
++{
++  std::unordered_map<int64_t, std::vector<int64_t>> successors;
++  std::unordered_map<int64_t, size_t> indegree;
++  for (auto state : states) {
++    indegree[state->id] = 0;
++  }
++  for (auto state : states) {
++    if (!state->init || state->init == state->id) {
++      continue;
++    }
++    std::vector<int64_t> todo{state->init};
++    std::unordered_set<int64_t> seen;
++    while (!todo.empty()) {
++      auto id = todo.back();
++      todo.pop_back();
++      id = id < 0 ? -id : id;
++      if (!seen.insert(id).second) {
++        continue;
++      }
++      auto line = btor2parser_get_line_by_id(parser, id);
++      if (!line) {
++        throw PonoException("Missing BTOR2 reset dependency");
++      }
++      if (line->tag == BTOR2_TAG_state) {
++        successors[id].push_back(state->id);
++        ++indegree[state->id];
++      } else {
++        for (uint32_t arg = 0; arg < line->nargs; ++arg) {
++          todo.push_back(line->args[arg]);
++        }
++      }
++    }
++  }
++  std::queue<int64_t> ready;
++  for (const auto & entry : indegree) {
++    if (!entry.second) {
++      ready.push(entry.first);
++    }
++  }
++  size_t visited = 0;
++  while (!ready.empty()) {
++    auto id = ready.front();
++    ready.pop();
++    ++visited;
++    for (auto target : successors[id]) {
++      if (!--indegree[target]) {
++        ready.push(target);
++      }
++    }
++  }
++  if (visited != states.size()) {
++    throw PonoException(
++        "BTOR2 k-induction certificates require stratified resets");
++  }
++}
++
++class HistoryWriter
++{
++ public:
++  HistoryWriter(int64_t maximum, int64_t boolsort)
++      : maximum_(maximum), boolsort_(boolsort)
++  {
++  }
++
++  int64_t fresh()
++  {
++    if (maximum_ + 1 >= BTOR2_FORMAT_MAXID) {
++      throw PonoException("BTOR2 certificate exceeds the node-ID limit");
++    }
++    return ++maximum_;
++  }
++
++  int64_t value(const char * tag,
++                int64_t sort,
++                const std::vector<int64_t> & args = {})
++  {
++    auto id = fresh();
++    out << id << ' ' << tag << ' ' << sort;
++    for (auto arg : args) {
++      out << ' ' << arg;
++    }
++    out << '\n';
++    return id;
++  }
++
++  int64_t boolean(const char * tag, int64_t left, int64_t right)
++  {
++    return value(tag, boolsort_, {left, right});
++  }
++
++  int64_t negate(int64_t term) { return value("not", boolsort_, {term}); }
++
++  int64_t conjunction(const std::vector<int64_t> & terms, int64_t one)
++  {
++    auto result = one;
++    for (auto term : terms) {
++      result = boolean("and", result, term);
++    }
++    return result;
++  }
++
++  void assignment(const char * tag,
++                  int64_t sort,
++                  int64_t state,
++                  int64_t expression)
++  {
++    value(tag, sort, {state, expression});
++  }
++
++  static int64_t mapped(int64_t id, const IdMap & frame)
++  {
++    auto found = frame.find(id < 0 ? -id : id);
++    if (found == frame.end()) {
++      throw PonoException("Unsupported BTOR2 value reference in history witness");
++    }
++    return id < 0 ? -found->second : found->second;
++  }
++
++  // Copy one original value expression, preserving indexed parameters and
++  // constants. At historical frames inputs become unconstrained history state.
++  void copy(const Btor2Line & line, IdMap & frame, bool current)
++  {
++    const auto id = current ? line.id : fresh();
++    frame[line.id] = id;
++    const bool historical_input = !current && line.tag == BTOR2_TAG_input;
++    out << id << ' ' << (historical_input ? "state" : line.name);
++    if (line.tag == BTOR2_TAG_sort) {
++      out << " bitvec " << line.sort.bitvec.width;
++    } else {
++      if (line.sort.id) {
++        out << ' ' << line.sort.id;
++      }
++      for (uint32_t arg = 0; arg < line.nargs; ++arg) {
++        out << ' ' << mapped(line.args[arg], frame);
++      }
++      if (line.tag == BTOR2_TAG_uext || line.tag == BTOR2_TAG_sext) {
++        out << ' ' << line.args[line.nargs];
++      } else if (line.tag == BTOR2_TAG_slice) {
++        out << ' ' << line.args[line.nargs] << ' '
++            << line.args[line.nargs + 1];
++      }
++      if (line.constant) {
++        out << ' ' << line.constant;
++      }
++      if (line.tag == BTOR2_TAG_state || line.tag == BTOR2_TAG_input) {
++        if (current) {
++          out << " =" << line.id;
++        } else {
++          out << " pono_history_" << id;
++        }
++      }
++    }
++    out << '\n';
++  }
++
++  std::ostringstream out;
++
++ private:
++  int64_t maximum_;
++  int64_t boolsort_;
++};
++
++}  // namespace
++
++void dump_btor2_kind_certificate(const std::string & model_filename,
++                                 unsigned long property_index,
++                                 uint64_t depth,
++                                 const std::string & certificate_filename)
++{
++  std::error_code equivalence_error;
++  const bool same_file = std::filesystem::equivalent(
++      model_filename, certificate_filename, equivalence_error);
++  if (model_filename == certificate_filename || same_file) {
++    throw PonoException("Certificate output must differ from the original model");
++  }
++  auto file = std::unique_ptr<FILE, decltype(&fclose)>(
++      fopen(model_filename.c_str(), "r"), &fclose);
++  if (!file) {
++    throw PonoException("Cannot open original BTOR2 model for certification");
++  }
++  auto parser = std::unique_ptr<Btor2Parser, decltype(&btor2parser_delete)>(
++      btor2parser_new(), &btor2parser_delete);
++  if (!btor2parser_read_lines(parser.get(), file.get())) {
++    throw PonoException(std::string("Cannot parse BTOR2 certificate model: ")
++                        + btor2parser_error(parser.get()));
++  }
++
++  std::vector<Btor2Line *> lines, states, inputs, bads, constraints;
++  int64_t boolsort = 0;
++  auto iterator = btor2parser_iter_init(parser.get());
++  Btor2Line * line;
++  while ((line = btor2parser_iter_next(&iterator))) {
++    lines.push_back(line);
++    if (line->tag == BTOR2_TAG_sort) {
++      if (line->sort.tag != BTOR2_TAG_SORT_bitvec) {
++        throw PonoException(
++            "BTOR2 k-induction certificates currently support bit-vector sorts");
++      }
++      if (line->sort.bitvec.width == 1) {
++        boolsort = line->id;
++      }
++    } else if (line->tag == BTOR2_TAG_state) {
++      states.push_back(line);
++    } else if (line->tag == BTOR2_TAG_input) {
++      inputs.push_back(line);
++    } else if (line->tag == BTOR2_TAG_bad) {
++      bads.push_back(line);
++    } else if (line->tag == BTOR2_TAG_constraint) {
++      constraints.push_back(line);
++    } else if (line->tag == BTOR2_TAG_justice || line->tag == BTOR2_TAG_fair) {
++      throw PonoException("BTOR2 k-induction certificates require safety models");
++    }
++  }
++  if (bads.size() != 1 || property_index != 0) {
++    throw PonoException(
++        "BTOR2 k-induction certificates require exactly one bad property");
++  }
++  check_stratified(parser.get(), states);
++
++  const uint64_t k = std::max<uint64_t>(1, depth);
++  const int64_t maximum = btor2parser_max_id(parser.get());
++  if (maximum >= BTOR2_FORMAT_MAXID - 2) {
++    throw PonoException("BTOR2 model leaves no node IDs for a certificate");
++  }
++  // Preflight the product before allocating frame maps or constructing output.
++  const uint64_t per_frame = lines.size() + 6 * states.size()
++                             + 2 * inputs.size() + 4 * constraints.size() + 32;
++  if (k > (static_cast<uint64_t>(BTOR2_FORMAT_MAXID - maximum - 2))
++              / per_frame) {
++    throw PonoException("BTOR2 k-induction certificate is too large");
++  }
++  HistoryWriter writer(maximum, boolsort);
++  writer.out << "; pono k-induction depth=" << depth << '\n'
++             << "; Stratified word-level history witness, frames=" << k << '\n';
++  std::vector<IdMap> frames(static_cast<size_t>(k));
++  // The latest frame is the shared original circuit, including its reset,
++  // transition and current constraints. Its input/state symbols form the
++  // explicit CerBtorA simulation map.
++  for (auto original : lines) {
++    if (original->tag == BTOR2_TAG_bad || original->tag == BTOR2_TAG_output) {
++      continue;
++    }
++    writer.copy(*original, frames.back(), true);
++  }
++  if (!boolsort) {
++    // A bad property always has width one, but a separate explicit sort may
++    // still be absent in malformed/unusual input. Parsing normally rules out
++    // this case; keep the invariant builder fail-closed.
++    throw PonoException("BTOR2 model has no one-bit sort");
++  }
++  for (size_t frame = 0; frame + 1 < frames.size(); ++frame) {
++    for (auto original : lines) {
++      if (original->tag == BTOR2_TAG_sort || is_directive(original->tag)) {
++        continue;
++      }
++      writer.copy(*original, frames[frame], false);
++    }
++  }
++
++  const auto zero = writer.value("zero", boolsort);
++  const auto one = writer.value("one", boolsort);
++  std::vector<int64_t> enabled;
++  enabled.reserve(frames.size());
++  for (size_t frame = 0; frame < frames.size(); ++frame) {
++    enabled.push_back(writer.value("state", boolsort));
++    writer.assignment("init", boolsort, enabled.back(),
++                      frame + 1 == frames.size() ? one : zero);
++  }
++  writer.assignment("next", boolsort, enabled.back(), enabled.back());
++  for (size_t frame = 0; frame + 1 < frames.size(); ++frame) {
++    writer.assignment("next", boolsort, enabled[frame], enabled[frame + 1]);
++    for (auto state : states) {
++      writer.assignment("next", state->sort.id,
++                        frames[frame].at(state->id),
++                        frames[frame + 1].at(state->id));
++    }
++    for (auto input : inputs) {
++      writer.assignment("next", input->sort.id,
++                        frames[frame].at(input->id),
++                        frames[frame + 1].at(input->id));
++    }
++  }
++
++  std::vector<int64_t> invariant{enabled.back()};
++  for (size_t frame = 0; frame < frames.size(); ++frame) {
++    const auto & current = frames[frame];
++    const auto good = writer.negate(
++        HistoryWriter::mapped(bads.front()->args[0], current));
++    invariant.push_back(writer.boolean("implies", enabled[frame], good));
++
++    // Historical constraints belong to the invariant. Placing them among the
++    // witness's constraints would restrict arbitrary auxiliary histories and
++    // invalidate the simulation obligations.
++    for (auto constraint : constraints) {
++      invariant.push_back(writer.boolean(
++          "implies", enabled[frame],
++          HistoryWriter::mapped(constraint->args[0], current)));
++    }
++    if (frame + 1 < frames.size()) {
++      invariant.push_back(writer.boolean(
++          "implies", enabled[frame], enabled[frame + 1]));
++      for (auto state : states) {
++        if (!state->next) {
++          // A state without an update has an unconstrained successor. The
++          // actual value is still recorded by the shift registers, but there
++          // is no transition equality to assert for it.
++          continue;
++        }
++        auto relation = writer.boolean(
++            "eq", frames[frame + 1].at(state->id),
++            HistoryWriter::mapped(state->next, current));
++        invariant.push_back(
++            writer.boolean("implies", enabled[frame], relation));
++      }
++    }
++    if (frame) {
++      const auto boundary = writer.boolean(
++          "and", writer.negate(enabled[frame - 1]), enabled[frame]);
++      for (auto state : states) {
++        if (!state->init || state->init == state->id) {
++          continue;
++        }
++        auto reset = writer.boolean("eq", current.at(state->id),
++                                    HistoryWriter::mapped(state->init, current));
++        invariant.push_back(writer.boolean("implies", boundary, reset));
++      }
++    }
++  }
++  const auto violation = writer.negate(writer.conjunction(invariant, one));
++  writer.out << writer.fresh() << " bad " << violation << '\n';
++  std::ofstream output(certificate_filename);
++  if (!output) {
++    throw PonoException("Cannot open BTOR2 k-induction certificate output");
++  }
++  output << writer.out.str();
++  output.close();
++  if (!output) {
++    throw PonoException("Failed writing BTOR2 k-induction certificate");
++  }
++}
++
++}  // namespace pono
+diff --git a/printers/btor2_kind_certificate_printer.h b/printers/btor2_kind_certificate_printer.h
+new file mode 100644
+index 0000000..3a53453
+--- /dev/null
++++ b/printers/btor2_kind_certificate_printer.h
+@@ -0,0 +1,20 @@
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++namespace pono {
++
++/** Emit the stratified, word-level history witness of Yu et al. (FMCAD 2022).
++ *
++ * depth is the accepted ordinary property-induction depth, not a BMC bound or
++ * a simple-path completeness bound. A depth-zero tautology uses one history
++ * frame. The resulting BTOR2 circuit must be independently checked against
++ * model_filename (for example by CerBtorA).
++ */
++void dump_btor2_kind_certificate(const std::string & model_filename,
++                                 unsigned long property_index,
++                                 uint64_t depth,
++                                 const std::string & certificate_filename);
++
++}  // namespace pono
+diff --git a/tests/encoders/inputs/btor2/no-op-aliases.btor2 b/tests/encoders/inputs/btor2/no-op-aliases.btor2
+new file mode 100644
+index 0000000..f45895d
+--- /dev/null
++++ b/tests/encoders/inputs/btor2/no-op-aliases.btor2
+@@ -0,0 +1,11 @@
++1 sort bitvec 1
++2 sort bitvec 4
++3 zero 2
++4 state 2 state
++5 init 2 4 3
++6 next 2 4 4
++7 uext 2 4 0
++8 sext 2 4 0
++9 slice 2 4 3 0
++10 zero 1
++11 bad 10 always_safe
+diff --git a/tests/encoders/inputs/btor2/state-id-alias.btor2 b/tests/encoders/inputs/btor2/state-id-alias.btor2
+new file mode 100644
+index 0000000..e93bdfc
+--- /dev/null
++++ b/tests/encoders/inputs/btor2/state-id-alias.btor2
+@@ -0,0 +1,7 @@
++1 sort bitvec 1
++2 zero 1
++3 state 1 state
++4 init 1 3 2
++5 next 1 3 3
++6 output 3 alias_of_state
++7 bad 2 safe
+diff --git a/tests/encoders/inputs/btor2/variable-rotate.btor2 b/tests/encoders/inputs/btor2/variable-rotate.btor2
+new file mode 100644
+index 0000000..feef592
+--- /dev/null
++++ b/tests/encoders/inputs/btor2/variable-rotate.btor2
+@@ -0,0 +1,12 @@
++1 sort bitvec 5
++2 sort bitvec 1
++3 const 1 10001
++4 const 1 00110
++5 rol 1 3 4
++6 const 1 00011
++7 neq 2 5 6
++8 bad 7 rol_by_value_modulo_width
++9 ror 1 3 4
++10 const 1 11000
++11 neq 2 9 10
++12 bad 11 ror_by_value_modulo_width
+diff --git a/tests/encoders/test_btor2.cpp b/tests/encoders/test_btor2.cpp
+index bcea10d..2b5b9bd 100644
+--- a/tests/encoders/test_btor2.cpp
++++ b/tests/encoders/test_btor2.cpp
+@@ -439,6 +439,50 @@ TEST_P(Btor2UnitTests, LivenessConditionsReachTheProverSolver)
+   }
+ }
+ 
++TEST_P(Btor2UnitTests, VariableRotateEncoding)
++{
++  SmtSolver s = create_solver(GetParam());
++  s->set_opt("incremental", "true");
++  FunctionalTransitionSystem fts(s);
++  // The rotate amount is value 6 in BTOR2 node 4.  For width 5 this must
++  // rotate by 6 % 5 = 1, rather than by the operand's node ID (4).
++  string filename = STRFY(PONO_SRC_DIR);
++  filename += "/tests/encoders/inputs/btor2/variable-rotate.btor2";
++  BTOR2Encoder be(filename, fts);
++  ASSERT_EQ(be.propvec().size(), 2);
++  for (const Term & prop : be.propvec()) {
++    s->push();
++    s->assert_formula(s->make_term(Not, prop));
++    EXPECT_TRUE(s->check_sat().is_unsat());
++    s->pop();
++  }
++}
++
++TEST_P(Btor2UnitTests, StateIdentityUsesBtor2Id)
++{
++  SmtSolver s = create_solver(GetParam());
++  FunctionalTransitionSystem fts(s);
++  string filename = STRFY(PONO_SRC_DIR);
++  filename += "/tests/encoders/inputs/btor2/state-id-alias.btor2";
++  BTOR2Encoder be(filename, fts);
++  EXPECT_TRUE(be.is_state(3));
++  // Node 6 is an output that aliases state node 3 exactly.  Candidate-file
++  // validation must nevertheless reject 6 as a state ID.
++  EXPECT_FALSE(be.is_state(6));
++}
++
++TEST_P(Btor2UnitTests, NoOpBitVectorOperatorsReuseTerm)
++{
++  SmtSolver s = create_solver(GetParam());
++  FunctionalTransitionSystem fts(s);
++  string filename = STRFY(PONO_SRC_DIR);
++  filename += "/tests/encoders/inputs/btor2/no-op-aliases.btor2";
++  BTOR2Encoder be(filename, fts);
++  EXPECT_EQ(be.term(4), be.term(7));
++  EXPECT_EQ(be.term(4), be.term(8));
++  EXPECT_EQ(be.term(4), be.term(9));
++}
++
+ INSTANTIATE_TEST_SUITE_P(
+     ,
+     Btor2FileUnitTests,
+diff --git a/tests/test_ic3bits.cpp b/tests/test_ic3bits.cpp
+index c1aff05..6665746 100644
+--- a/tests/test_ic3bits.cpp
++++ b/tests/test_ic3bits.cpp
+@@ -63,6 +63,77 @@ TEST_P(IC3BitsUnitTests, CounterSystemSafe)
+   ASSERT_TRUE(check_invar(fts, prop_term, invar));
+ }
+ 
++TEST_P(IC3BitsUnitTests, InvariantRestrictedFunctionalSystemSafe)
++{
++  FunctionalTransitionSystem fts(s);
++  Term input = fts.make_inputvar("partial_input", boolsort);
++  Term a = fts.make_statevar("partial_a", boolsort);
++  Term b = fts.make_statevar("partial_b", boolsort);
++  Term c = fts.make_statevar("partial_c", boolsort);
++  Term solver_false = s->make_term(false);
++  fts.constrain_init(s->make_term(Not, a));
++  fts.constrain_init(s->make_term(Not, b));
++  fts.constrain_init(s->make_term(Not, c));
++  fts.assign_next(a, input);
++  fts.assign_next(b, a);
++  fts.assign_next(c, b);
++  ASSERT_TRUE(fts.is_deterministic());
++
++  // The invariant removes transitions with a true input.  The resulting
++  // transition relation is no longer right-total, but the update functions
++  // still select at most one successor for fixed current-state and input
++  // values.
++  fts.add_invar(s->make_term(Not, a));
++  ASSERT_TRUE(fts.is_functional());
++  ASSERT_TRUE(fts.is_partial_function());
++  ASSERT_FALSE(fts.is_deterministic());
++
++  Term prop_term = s->make_term(Not, c);
++  SafetyProperty p(s, prop_term);
++  IC3Bits ic3bits(p, fts, s);
++  ASSERT_EQ(ic3bits.prove(), TRUE);
++  ASSERT_TRUE(check_invar(fts, prop_term, ic3bits.invar()));
++}
++
++TEST_P(IC3BitsUnitTests, InvariantRestrictedFunctionalSystemUnsafe)
++{
++  FunctionalTransitionSystem fts(s);
++  Term guard_input = fts.make_inputvar("partial_unsafe_guard_input", boolsort);
++  Term bad_input = fts.make_inputvar("partial_unsafe_bad_input", boolsort);
++  Term guard = fts.make_statevar("partial_unsafe_guard", boolsort);
++  Term bad = fts.make_statevar("partial_unsafe_bad", boolsort);
++  fts.constrain_init(s->make_term(Not, guard));
++  fts.constrain_init(s->make_term(Not, bad));
++  fts.assign_next(guard, guard_input);
++  fts.assign_next(bad, bad_input);
++  ASSERT_TRUE(fts.is_deterministic());
++
++  // This removes transitions where guard_input is true, but bad_input remains
++  // independent and can still reach a bad state in one step.
++  fts.add_invar(s->make_term(Not, guard));
++  ASSERT_TRUE(fts.is_partial_function());
++  ASSERT_FALSE(fts.is_deterministic());
++
++  Term prop_term = s->make_term(Not, bad);
++  SafetyProperty p(s, prop_term);
++  IC3Bits ic3bits(p, fts, s);
++  ASSERT_EQ(ic3bits.check_until(2), FALSE);
++  vector<UnorderedTermMap> cex;
++  ASSERT_TRUE(ic3bits.witness(cex));
++}
++
++TEST_P(IC3BitsUnitTests, IncompleteFunctionalSystemIsNotPartialFunction)
++{
++  FunctionalTransitionSystem fts(s);
++  Term updated = fts.make_statevar("incomplete_updated", boolsort);
++  fts.make_statevar("incomplete_unconstrained", boolsort);
++  fts.assign_next(updated, s->make_term(false));
++
++  ASSERT_TRUE(fts.is_functional());
++  ASSERT_FALSE(fts.is_partial_function());
++  ASSERT_FALSE(fts.is_deterministic());
++}
++
+ INSTANTIATE_TEST_SUITE_P(ParameterizedSolverIC3BitsUnitTests,
+                          IC3BitsUnitTests,
+                          testing::ValuesIn(available_solver_enums()));

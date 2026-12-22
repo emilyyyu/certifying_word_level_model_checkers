@@ -1,0 +1,144 @@
+diff --git a/src/base/abcc/abcVerify.c b/src/base/abcc/abcVerify.c
+index cd2be8d..c66c1ec 100644
+--- a/src/base/abcc/abcVerify.c
++++ b/src/base/abcc/abcVerify.c
+@@ -2895,7 +2895,7 @@ int Abc_CommandPdr( Abc_Frame_t * pAbc, int argc, char ** argv )
+     int c;
+     Pdr_ManSetDefaultParams( pPars );
+     Extra_UtilGetoptReset();
+-    while ( ( c = Extra_UtilGetopt( argc, argv, "MFCDQTHGSLIaxrmuyfqipdegjonctksvwzhb" ) ) != EOF )
++    while ( ( c = Extra_UtilGetopt( argc, argv, "MFCDQTHGSLIWaxrmuyfqipdegjonctksvwzhb" ) ) != EOF )
+     {
+         switch ( c )
+         {
+@@ -3016,6 +3016,15 @@ int Abc_CommandPdr( Abc_Frame_t * pAbc, int argc, char ** argv )
+             pPars->pInvFileName = argv[globalUtilOptind];
+             globalUtilOptind++;
+             break;
++        case 'W':
++            if ( globalUtilOptind >= argc )
++            {
++                Abc_Print( -1, "Command line switch \"-W\" should be followed by a file name.\n" );
++                goto usage;
++            }
++            pPars->pWitFileName = argv[globalUtilOptind];
++            globalUtilOptind++;
++            break;
+         case 'a':
+             pPars->fSolveAll ^= 1;
+             break;
+@@ -3144,6 +3153,7 @@ usage:
+     Abc_Print( -2, "\t-S num : * value to seed the SAT solver with [default = %d]\n",                          pPars->nRandomSeed );
+     Abc_Print( -2, "\t-L file: the log file name [default = %s]\n",                                          pLogFileName ? pLogFileName : "no logging" );
+     Abc_Print( -2, "\t-I file: the invariant file name [default = %s]\n",                                    pPars->pInvFileName ? pPars->pInvFileName : "default name" );
++    Abc_Print( -2, "\t-W file: dump AIGER witness circuit when property is proved [default = none]\n" );
+     Abc_Print( -2, "\t-a     : toggle solving all outputs even if one of them is SAT [default = %s]\n",      pPars->fSolveAll? "yes": "no" );
+     Abc_Print( -2, "\t-x     : toggle storing CEXes when solving all outputs [default = %s]\n",              pPars->fStoreCex? "yes": "no" );
+     Abc_Print( -2, "\t-r     : toggle using more effort in generalization [default = %s]\n",                 pPars->fTwoRounds? "yes": "no" );
+diff --git a/src/proof/pdr/pdr.h b/src/proof/pdr/pdr.h
+index 0d3929e..5c0b64a 100644
+--- a/src/proof/pdr/pdr.h
++++ b/src/proof/pdr/pdr.h
+@@ -88,6 +88,7 @@ struct Pdr_Par_t_
+     abctime timeLastSolved; // the time when the last output was solved
+     Vec_Int_t * vOutMap;  // in the multi-output mode, contains status for each PO (0 = sat; 1 = unsat; negative = undecided)
+     char * pInvFileName;  // invariable file name
++    char * pWitFileName;  // AIGER witness circuit file name
+     int fBlocking;        // clause pushing with blocking
+ };
+ 
+diff --git a/src/proof/pdr/pdrCore.c b/src/proof/pdr/pdrCore.c
+index 0b267e2..44374be 100644
+--- a/src/proof/pdr/pdrCore.c
++++ b/src/proof/pdr/pdrCore.c
+@@ -82,6 +82,7 @@ void Pdr_ManSetDefaultParams( Pdr_Par_t * pPars )
+     pPars->nDropOuts      =       0;  // the number of timed out outputs
+     pPars->timeLastSolved =       0;  // last one solved
+     pPars->pInvFileName   =    NULL;  // invariant file name
++    pPars->pWitFileName   =    NULL;  // AIGER witness circuit file name
+     pPars->fBlocking      =       0;  // clause pushing with blocking
+     pPars->pFuncProgress  =    NULL;  // progress/termination callback
+     pPars->pProgress      =    NULL;  // progress callback data
+@@ -1894,6 +1895,8 @@ int Pdr_ManSolve( Aig_Man_t * pAig, Pdr_Par_t * pPars )
+         p->pAig->vSeqModelVec = p->vCexes;
+         p->vCexes = NULL;
+     }
++    if ( RetValue == 1 && p->pPars->pWitFileName )
++        Pdr_ManDumpWitnessAig( p, p->pPars->pWitFileName );
+     if ( p->pPars->fDumpInv )
+     {
+         char * pFileName = pPars->pInvFileName ? pPars->pInvFileName : Extra_FileNameGenericAppend(p->pAig->pName, "_inv.pla");
+diff --git a/src/proof/pdr/pdrInt.h b/src/proof/pdr/pdrInt.h
+index 1ea15ef..f029a77 100644
+--- a/src/proof/pdr/pdrInt.h
++++ b/src/proof/pdr/pdrInt.h
+@@ -215,6 +215,7 @@ extern Vec_Int_t *     Pdr_ManCountFlopsInv( Pdr_Man_t * p );
+ extern void            Pdr_ManPrintProgress( Pdr_Man_t * p, int fClose, abctime Time );
+ extern void            Pdr_ManPrintClauses( Pdr_Man_t * p, int kStart );
+ extern void            Pdr_ManDumpClauses( Pdr_Man_t * p, char * pFileName, int fProved );
++extern void            Pdr_ManDumpWitnessAig( Pdr_Man_t * p, char * pFileName );
+ extern Vec_Str_t *     Pdr_ManDumpString( Pdr_Man_t * p );
+ extern void            Pdr_ManReportInvariant( Pdr_Man_t * p );
+ extern void            Pdr_ManVerifyInvariant( Pdr_Man_t * p );
+diff --git a/src/proof/pdr/pdrInv.c b/src/proof/pdr/pdrInv.c
+index 0f7db15..e9405b4 100644
+--- a/src/proof/pdr/pdrInv.c
++++ b/src/proof/pdr/pdrInv.c
+@@ -338,6 +338,57 @@ void Pdr_ManDumpAig( Aig_Man_t * p, Vec_Ptr_t * vCubes )
+     Abc_Print(1, "Dumped modified AIG into file \"aig_with_clauses.aig\".\n" );
+ }
+ 
++void Pdr_ManDumpWitnessAig( Pdr_Man_t * p, char * pFileName )
++{
++    Aig_Man_t * pAig = p->pAig;
++    Aig_Man_t * pNew;
++    Aig_Obj_t * pObj, * pCubeObj, * pLit, * pOrigBad, * pInvBad, * pBadNew;
++    Vec_Ptr_t * vCubes;
++    Pdr_Set_t * pCube;
++    int i, n, kStart;
++    kStart = Pdr_ManFindInvariantStart( p );
++    vCubes = Pdr_ManCollectCubes( p, kStart );
++    pNew = Aig_ManStart( Aig_ManObjNumMax(pAig) );
++    pNew->pName = Abc_UtilStrsav( pAig->pName );
++    pNew->pSpec = Abc_UtilStrsav( pAig->pSpec );
++    Aig_ManCleanData( pAig );
++    Aig_ManConst1(pAig)->pData = Aig_ManConst1(pNew);
++    Aig_ManForEachCi( pAig, pObj, i )
++        pObj->pData = Aig_ObjCreateCi( pNew );
++    Aig_ManForEachNode( pAig, pObj, i )
++        pObj->pData = Aig_And( pNew, Aig_ObjChild0Copy(pObj), Aig_ObjChild1Copy(pObj) );
++    pOrigBad = Aig_ManConst0(pNew);
++    Saig_ManForEachPo( pAig, pObj, i )
++        pOrigBad = Aig_Or( pNew, pOrigBad, Aig_ObjChild0Copy(pObj) );
++    pInvBad = Aig_ManConst0(pNew);
++    Vec_PtrForEachEntry( Pdr_Set_t *, vCubes, pCube, i )
++    {
++        if ( pCube->nRefs == -1 )
++            continue;
++        pCubeObj = Aig_ManConst1(pNew);
++        for ( n = 0; n < pCube->nLits; n++ )
++        {
++            assert( Abc_Lit2Var(pCube->Lits[n]) < Saig_ManRegNum(pAig) );
++            pLit = Aig_NotCond( Aig_ManCi(pNew, Saig_ManPiNum(pAig) + Abc_Lit2Var(pCube->Lits[n])), Abc_LitIsCompl(pCube->Lits[n]) );
++            pCubeObj = Aig_And( pNew, pCubeObj, pLit );
++        }
++        pInvBad = Aig_Or( pNew, pInvBad, pCubeObj );
++    }
++    pBadNew = Aig_Or( pNew, pOrigBad, pInvBad );
++    Aig_ObjCreateCo( pNew, pBadNew );
++    Saig_ManForEachLi( pAig, pObj, i )
++        Aig_ObjCreateCo( pNew, Aig_ObjChild0Copy(pObj) );
++    Aig_ManCleanup( pNew );
++    Aig_ManSetRegNum( pNew, Aig_ManRegNum(pAig) );
++    if ( !Aig_ManCheck(pNew) )
++        Abc_Print( 1, "Pdr_ManDumpWitnessAig(): The check has failed.\n" );
++    Ioa_WriteAiger( pNew, pFileName, 0, 0 );
++    Aig_ManStop( pNew );
++    Vec_PtrFree( vCubes );
++    if ( !p->pPars->fSilent )
++        Abc_Print( 1, "Dumped AIGER witness circuit into file \"%s\".\n", pFileName );
++}
++
+ /**Function*************************************************************
+ 
+   Synopsis    []

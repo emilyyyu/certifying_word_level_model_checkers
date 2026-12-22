@@ -1,0 +1,19 @@
+diff --git a/pono.cpp b/pono.cpp
+--- a/pono.cpp
++++ b/pono.cpp
+@@ -363,6 +363,14 @@ ProverResult check_prop(PonoOptions pono_options,
+         || !pono_options.reset_name_.empty() || pono_options.static_coi_
+         || pono_options.pseudo_init_prop_ || pono_options.promote_inputvars_
+         || pono_options.assume_prop_ || pono_options.cegp_abs_vals_
+-        || pono_options.ceg_bv_arith_ || pono_options.ceg_prophecy_arrays_)
++        || pono_options.ceg_prophecy_arrays_)
+       throw PonoException("BTOR2 certificates require the original safety transition system; disable state-space modifiers");
++    if (pono_options.ceg_bv_arith_) {
++      if (pono_options.engine_ != IC3IA_ENGINE
++          || pono_options.ceg_bv_arith_as_free_symbol_)
++        throw PonoException("Certified BV arithmetic abstraction requires IC3IA with uninterpreted functions");
++      // CegarOpsUf retains and concretizes its invariant only in this mode.
++      // The certificate below is checked against the untouched input system.
++      pono_options.check_invar_ = true;
++    }
+     if (pono_options.engine_ == KIND) {
